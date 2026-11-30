@@ -16,108 +16,85 @@ class UniversityAssistant:
         if not api_key:
             raise ValueError("COHERE_API_KEY bulunamadı! .env dosyasını kontrol edin.")
 
-        # 25 saniyelik zaman aşımı ekleyerek sonsuz dönmeyi engelliyoruz
-        self.co = cohere.ClientV2(api_key=api_key, timeout=25.0)
+        self.co = cohere.ClientV2(api_key=api_key)
         self.retriever = UniversityRetriever(persist_directory=persist_directory)
+        self.model = "command-r-08-2024"
 
-    def _prepare_context(self, question: str, top_k: int = 3):
+    def _prepare_context(self, question: str, top_k: int = 6):
         if not question or not question.strip():
             raise ValueError("Lütfen geçerli bir soru girin.")
+
+        kapsamli_kelimeler = [
+            "müfredat", "dersler", "bütün", "tüm", "hepsi",
+            "listele", "takvim", "bölümler", "yönetmelik", "revize", "akademik"
+        ]
+        if any(kelime in question.lower() for kelime in kapsamli_kelimeler):
+            top_k = max(top_k, 12)
 
         retrieved_docs = self.retriever.search(question, top_k=top_k)
         if not retrieved_docs:
             return None, []
 
-        context_blocks = []
-        unique_sources = []
-        seen = set()
+        selected_docs = retrieved_docs[:15]
 
-        for idx, doc in enumerate(retrieved_docs, 1):
-            context_blocks.append(
-                f"[Belge {idx} | Dosya: {doc['source']} | Sayfa: {doc['page']}]\n{doc['text']}"
+        context_parts = []
+        for idx, doc in enumerate(selected_docs, 1):
+            context_parts.append(
+                f"[Kaynak {idx} | Belge: {doc['source']} | Sayfa: {doc['page']}]\n{doc['text']}"
             )
-            source_key = (doc["source"], doc["page"])
-            if source_key not in seen:
-                seen.add(source_key)
-                unique_sources.append({
-                    "source": doc["source"],
-                    "page": doc["page"],
-                    "score": doc["score"],
-                    "snippet": doc["text"]
-                })
+        context_text = "\n\n---\n\n".join(context_parts)
 
-        # Veritabanındaki tüm belge isimlerini genel katalog olarak ekliyoruz
-        all_docs = self.retriever.get_all_document_names()
-        docs_catalog = ", ".join(all_docs)
+        system_prompt = f"""Sen Kastamonu Üniversitesi genel mevzuatları ile Mühendislik ve Mimarlık Fakültesi (MMF) resmi belgeleri üzerinde çalışan uzman bir öğrenci bilgi asistanısın.
 
-        system_prompt = (
-            "Sen Kastamonu Üniversitesi Mühendislik ve Mimarlık Fakültesi için geliştirilmiş resmi bir öğrenci bilgi asistanısın. "
-            "Sana verilen [Belge] içeriklerine dayanarak öğrencinin sorusunu açık, net ve Türkçe olarak yanıtla.\n"
-            f"VERİTABANINDAKİ MEVCUT BELGE KATALOĞU: {docs_catalog}\n"
-            "KURALLAR:\n"
-            "1. Sadece sana verilen belgelerdeki ve katalogdaki bilgileri kullan. Olmayan bir bilgiyi asla tahmin etme veya uydurma.\n"
-            "2. Eğer sorunun cevabı verilen belgelerde yoksa 'Bu bilgi mevcut fakülte belgelerinde yer almamaktadır.' de.\n"
-            "3. Farklı yıllara ait müfredat veya takvim belgeleri varsa, cevabında hangi yılın belgesine göre konuştuğunu belirt.\n"
-            "4. Eğer öğrenci fakültedeki bölümleri veya genel belge kapsamını sorarsa, hem [Belge] içeriklerinden hem de yukarıdaki belge kataloğundan yararlanarak eksiksiz listele.\n"
-            "5. Yanıtını maddeler halinde düzenli ve anlaşılır yaz."
-        )
+KURALLAR:
+1. Aşağıda verilen "BELGE PARÇALARI" içindeki bilgilere dayanarak eksiksiz, net ve doğrudan cevap ver.
+2. Belgelerde ilgili tarihler veya dersler yer alıyorsa bunları kesinlikle atlama, eksiksiz olarak listele.
+3. Müfredat sorularında 1. Yarıyıldan 8. Yarıyıla kadar tüm zorunlu dersleri ve seçmeli gruplarını dönemlerine göre düzenli bir şekilde listele.
+4. Akademik takvim sorularında takvime ait dönemsel tarihleri açık ve anlaşılır bir şekilde sun.
+5. Cevabını açık, düzenli ve resmi bir dille Türkçe olarak sun.
 
-        context_text = "\n\n---\n\n".join(context_blocks)
-        user_prompt = f"BAĞLAM BELGELERİ:\n{context_text}\n\nÖĞRENCİ SORUSU: {question}"
+BELGE PARÇALARI:
+{context_text}"""
 
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-        return messages, unique_sources
+        return system_prompt, selected_docs
 
-    def ask(self, question: str, top_k: int = 3) -> dict:
-        """Pytest ve terminal kullanımı için tek seferde tam yanıt döndürür."""
-        messages, unique_sources = self._prepare_context(question, top_k=top_k)
-        if not messages:
+    def ask(self, question: str, top_k: int = 6):
+        system_prompt, retrieved_docs = self._prepare_context(question, top_k=top_k)
+        if not system_prompt:
             return {
-                "answer": "Üzgünüm, yüklenen üniversite belgelerinde bu soruya dair bir bilgi bulamadım.",
+                "answer": "Bu bilgi mevcut üniversite ve fakülte belgelerinde yer almamaktadır.",
                 "sources": []
             }
 
-        try:
-            response = self.co.chat(
-                model="command-r-08-2024",
-                messages=messages,
-                temperature=0.2
-            )
-            return {
-                "answer": response.message.content[0].text,
-                "sources": unique_sources
-            }
-        except Exception as e:
-            raise RuntimeError(f"Cohere API hatası: {e}")
+        response = self.co.chat(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": question}
+            ],
+            temperature=0.0
+        )
 
-    def ask_stream(self, question: str, top_k: int = 3):
-        """Streamlit arayüzü için kelimeleri anında ekrana akıtan (streaming) metot."""
-        messages, unique_sources = self._prepare_context(question, top_k=top_k)
-        if not messages:
-            def empty_gen():
-                yield "Üzgünüm, yüklenen üniversite belgelerinde bu soruya dair bir bilgi bulamadım."
-            return empty_gen(), []
+        return {
+            "answer": response.message.content[0].text,
+            "sources": retrieved_docs
+        }
 
-        def token_generator():
-            try:
-                stream = self.co.chat_stream(
-                    model="command-r-08-2024",
-                    messages=messages,
-                    temperature=0.2
-                )
-                for event in stream:
-                    if event.type == "content-delta":
-                        yield event.delta.message.content.text
-            except Exception as e:
-                yield f"\n\n⚠️ API Bağlantı/Limit Uyarısı: {e}"
+    def ask_stream(self, question: str, top_k: int = 6):
+        system_prompt, retrieved_docs = self._prepare_context(question, top_k=top_k)
+        if not system_prompt:
+            yield "Bu bilgi mevcut üniversite ve fakülte belgelerinde yer almamaktadır.", []
+            return
 
-        return token_generator(), unique_sources
+        stream = self.co.chat_stream(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": question}
+            ],
+            temperature=0.0
+        )
 
-
-if __name__ == "__main__":
-    asistan = UniversityAssistant()
-    sonuc = asistan.ask("Mühendislik ve Mimarlık Fakültesinde hangi bölümler var?")
-    print(sonuc["answer"])
+        for event in stream:
+            if event.type == "content-delta":
+                yield event.delta.message.content.text, retrieved_docs

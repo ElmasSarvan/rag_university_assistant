@@ -1,104 +1,96 @@
 import os
-import pymupdf as fitz  # PyMuPDF
+import pymupdf  # PyMuPDF güncel arayüzü (FutureWarning vermez)
 
 
-def extract_and_chunk_pdf(file_path: str, chunk_size: int = 1000, overlap: int = 200) -> list[dict]:
+def _extract_page_clean(page: pymupdf.Page) -> str:
     """
-    Verilen PDF dosyasını sayfa bazlı okur, temizler ve kaynak (metadata)
-    bilgisiyle birlikte örtüşen (overlapping) metin parçalarına (chunk) böler.
+    Sayfada tablo yapısı varsa (müfredat, ders programı, takvim vb.)
+    hücreleri tablo motoruyla okur; çok sütunlu müfredat tablolarında
+    sol yarıyılları (1, 3, 5, 7) ve sağ yarıyılları (2, 4, 6, 8) birbirinden ayırır.
     """
-    # Hata Yönetimi 1: Dosya var mı ve uzantısı .pdf mi?
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(f"Dosya bulunamadı: {file_path}")
+    tables = page.find_tables()
+    if tables and tables.tables:
+        left_rows = []
+        right_rows = []
+        normal_rows = []
 
-    if not file_path.lower().endswith(".pdf"):
-        raise ValueError("Desteklenmeyen dosya formatı! Lütfen yalnızca PDF dosyası yükleyin.")
+        for table in tables.tables:
+            extracted = table.extract()
+            if not extracted:
+                continue
 
+            col_count = len(extracted[0])
+            # İki yarıyılın yan yana durduğu geniş müfredat tablosu (ör. 6+ sütun)
+            if col_count >= 6:
+                mid_col = col_count // 2
+                for row in extracted:
+                    left_cells = [str(c).replace("\n", " ").strip() for c in row[:mid_col] if c and str(c).strip()]
+                    right_cells = [str(c).replace("\n", " ").strip() for c in row[mid_col:] if c and str(c).strip()]
+                    if left_cells:
+                        left_rows.append(" | ".join(left_cells))
+                    if right_cells:
+                        right_rows.append(" | ".join(right_cells))
+            else:
+                for row in extracted:
+                    cells = [str(c).replace("\n", " ").strip() for c in row if c and str(c).strip()]
+                    if cells:
+                        normal_rows.append(" | ".join(cells))
+
+        combined_table_text = []
+        if normal_rows:
+            combined_table_text.extend(normal_rows)
+        if left_rows:
+            combined_table_text.append("=== SOL SÜTUN (TEK YARIYILLAR: 1, 3, 5, 7) ===")
+            combined_table_text.extend(left_rows)
+        if right_rows:
+            combined_table_text.append("=== SAĞ SÜTUN (ÇİFT YARIYILLAR: 2, 4, 6, 8) ===")
+            combined_table_text.extend(right_rows)
+
+        table_output = "\n".join(combined_table_text).strip()
+        if len(table_output) > 100:
+            return table_output
+
+    # Tablo yoksa standart metin bloklarını koordinat sırasıyla oku
+    blocks = page.get_text("blocks")
+    text_blocks = [b for b in blocks if b[6] == 0 and b[4].strip()]
+    text_blocks.sort(key=lambda b: (round(b[1], 1), round(b[0], 1)))
+    return "\n".join(" ".join(b[4].split()) for b in text_blocks)
+
+
+def extract_and_chunk_pdf(pdf_path: str, chunk_size: int = 1200, overlap: int = 200) -> list[dict]:
+    """PDF belgesini sayfa sayfa ve tablo duyarlı okuyarak örtüşmeli metin parçalarına böler."""
+    if not os.path.exists(pdf_path):
+        raise FileNotFoundError(f"PDF dosyası bulunamadı: {pdf_path}")
+
+    if not pdf_path.lower().endswith(".pdf"):
+        raise ValueError(f"Geçersiz dosya formatı (yalnızca PDF desteklenir): {pdf_path}")
+
+    filename = os.path.basename(pdf_path)
     chunks = []
-    file_name = os.path.basename(file_path)
 
+    doc = pymupdf.open(pdf_path)
     try:
-        doc = fitz.open(file_path)
-    except Exception as e:
-        raise RuntimeError(f"PDF dosyası açılamadı veya bozuk: {e}")
+        for page_num in range(len(doc)):
+            page = doc[page_num]
+            text = _extract_page_clean(page)
+            if not text.strip():
+                continue
 
-    # Boş PDF kontrolü
-    if len(doc) == 0:
-        raise ValueError("Yüklenen PDF dosyası boş (0 sayfa).")
-
-    for page_num in range(len(doc)):
-        page = doc.load_page(page_num)
-        text = page.get_text("text").strip()
-
-        # Sayfada metin yoksa (örneğin sadece taranmış resimse) atla
-        if not text:
-            continue
-
-        # Gereksiz fazla boşlukları ve satır sonlarını düzenle
-        clean_text = " ".join(text.split())
-
-        # Metni belirlenen boyutta parçalara (chunk) böl (Overlap ile bağlam kopmasını önle)
-        start = 0
-        text_length = len(clean_text)
-
-        while start < text_length:
-            end = start + chunk_size
-            chunk_text = clean_text[start:end]
-
-            chunks.append({
-                "text": chunk_text,
-                "metadata": {
-                    "source": file_name,
-                    "page": page_num + 1  # İnsan okunabilirliği için sayfa 1'den başlar
-                }
-            })
-
-            # Bir sonraki parça için overlap kadar geri gelerek ilerle
-            start += (chunk_size - overlap)
-
-    doc.close()
-
-    if not chunks:
-        raise ValueError("PDF içerisinden okunabilir metin çıkarılamadı (Görsel/taranmış PDF olabilir).")
+            start = 0
+            text_len = len(text)
+            while start < text_len:
+                end = min(start + chunk_size, text_len)
+                chunk_text = text[start:end].strip()
+                if chunk_text:
+                    chunks.append({
+                        "text": chunk_text,
+                        "source": filename,
+                        "page": page_num + 1
+                    })
+                if end == text_len:
+                    break
+                start += (chunk_size - overlap)
+    finally:
+        doc.close()
 
     return chunks
-
-
-# Tüm data/ klasörünü toplu test etmek için:
-if __name__ == "__main__":
-    sample_dir = "data"
-
-    if not os.path.exists(sample_dir):
-        print(f"'{sample_dir}' klasörü bulunamadı!")
-    else:
-        pdf_files = [f for f in os.listdir(sample_dir) if f.lower().endswith(".pdf")]
-
-        if not pdf_files:
-            print("Test için 'data/' klasörüne PDF dosyaları ekleyin.")
-        else:
-            toplam_chunk = 0
-            basarili_dosya = 0
-            hatali_dosyalar = []
-
-            print(f"'{sample_dir}/' klasöründeki {len(pdf_files)} adet PDF kontrol ediliyor...\n")
-
-            for pdf in pdf_files:
-                test_file = os.path.join(sample_dir, pdf)
-                try:
-                    result = extract_and_chunk_pdf(test_file)
-                    toplam_chunk += len(result)
-                    basarili_dosya += 1
-                    print(f"[BAŞARILI] {pdf} -> {len(result)} parça")
-                except Exception as e:
-                    hatali_dosyalar.append((pdf, str(e)))
-                    print(f"[HATA]     {pdf} -> {e}")
-
-            print("\n" + "=" * 50)
-            print(f"ÖZET: {basarili_dosya}/{len(pdf_files)} dosya başarıyla okundu.")
-            print(f"Toplam oluşturulan metin parçası (chunk): {toplam_chunk}")
-
-            if hatali_dosyalar:
-                print("\nOkunamayan (taranmış/bozuk) dosyalar:")
-                for dosya, hata in hatali_dosyalar:
-                    print(f" - {dosya}: {hata}")
-            print("=" * 50)

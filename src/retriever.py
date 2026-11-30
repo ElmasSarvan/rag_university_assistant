@@ -1,4 +1,5 @@
 import os
+import time
 import glob
 import chromadb
 import cohere
@@ -26,7 +27,6 @@ class UniversityRetriever:
         )
 
     def index_documents(self, data_dir: str = "data"):
-        """data/ klasöründeki henüz indekslenmemiş PDF dosyalarını vektör veritabanına kaydeder."""
         if not os.path.exists(data_dir):
             raise FileNotFoundError(f"Veri klasörü bulunamadı: {data_dir}")
 
@@ -35,7 +35,6 @@ class UniversityRetriever:
             print(f"{data_dir} klasöründe hiç PDF dosyası bulunamadı.")
             return
 
-        # Daha önce indekslenmiş dosya isimlerini kontrol et
         existing_data = self.collection.get(include=["metadatas"])
         existing_sources = {
             meta["source"]
@@ -56,21 +55,34 @@ class UniversityRetriever:
                 continue
 
             texts = [c["text"] for c in chunks]
-            metadatas = [{"source": c["source"], "page": c["page"]} for c in chunks]
-            ids = [f"{filename}_p{c['page']}_c{i}" for i, c in enumerate(chunks)]
+            metadatas = [
+                {
+                    "source": c.get("source") or c.get("metadata", {}).get("source", filename),
+                    "page": c.get("page") or c.get("metadata", {}).get("page", 1),
+                }
+                for c in chunks
+            ]
+            ids = [
+                f"{filename}_p{m['page']:03d}_c{i:03d}"
+                for i, m in enumerate(metadatas)
+            ]
 
-            # Cohere multilingual embedding modeli ile vektörleştirme
-            response = self.co.embed(
-                texts=texts,
-                model="embed-multilingual-v3.0",
-                input_type="search_document",
-                embedding_types=["float"]
-            )
-            embeddings = response.embeddings.float_
+            batch_size = 90
+            all_embeddings = []
+            for start in range(0, len(texts), batch_size):
+                batch_texts = texts[start:start + batch_size]
+                response = self.co.embed(
+                    texts=batch_texts,
+                    model="embed-multilingual-v3.0",
+                    input_type="search_document",
+                    embedding_types=["float"]
+                )
+                all_embeddings.extend(response.embeddings.float_)
+                time.sleep(1.6)
 
             self.collection.add(
                 ids=ids,
-                embeddings=embeddings,
+                embeddings=all_embeddings,
                 documents=texts,
                 metadatas=metadatas
             )
@@ -78,8 +90,19 @@ class UniversityRetriever:
         total_chunks = self.collection.count()
         print(f"\nToplam kayıtlı parça sayısı: {total_chunks} ({len(pdf_files)}/{len(pdf_files)} dosya tamamlandı!)")
 
-    def search(self, query: str, top_k: int = 3) -> list[dict]:
-        """Kullanıcı sorgusuna anlamsal olarak en yakın belge parçalarını getirir."""
+    @staticmethod
+    def _normalize_tr(text: str) -> str:
+        return (
+            text.lower()
+            .replace("ü", "u")
+            .replace("ö", "o")
+            .replace("ı", "i")
+            .replace("ş", "s")
+            .replace("ç", "c")
+            .replace("ğ", "g")
+        )
+
+    def search(self, query: str, top_k: int = 5) -> list[dict]:
         if not query or not query.strip():
             raise ValueError("Arama sorgusu boş olamaz.")
 
@@ -97,7 +120,7 @@ class UniversityRetriever:
             include=["documents", "metadatas", "distances"]
         )
 
-        retrieved_docs = []
+        semantic_docs = []
         if results and results.get("documents") and results["documents"][0]:
             for text, meta, dist in zip(
                 results["documents"][0],
@@ -105,17 +128,70 @@ class UniversityRetriever:
                 results["distances"][0]
             ):
                 similarity_score = round(1 - dist, 4)
-                retrieved_docs.append({
+                semantic_docs.append({
                     "text": text,
                     "source": meta.get("source", "Bilinmeyen Kaynak"),
                     "page": meta.get("page", 1),
                     "score": similarity_score
                 })
 
-        return retrieved_docs
+        norm_query = self._normalize_tr(query)
+        target_roots = [
+            "cap", "cift", "yandal", "ime", "staj",
+            "takvim", "akademik", "bitirme", "mufredat", "revize", "ogretim", "ders"
+        ]
+        matched_keywords = [root for root in target_roots if root in norm_query]
+
+        exact_file_docs = []
+        seen_contents = set()
+
+        if matched_keywords:
+            dept_filters = [
+                d for d in ["bilgisayar", "biyomedikal", "elektrik", "genetik", "gida", "insaat", "makine", "metalurji", "peyzaj", "cevre"]
+                if d in norm_query
+            ]
+            year_filters = [y for y in ["2015", "2016", "2017", "2018", "2019", "2021", "2024", "2025", "2026", "2027"] if y in norm_query]
+
+            for doc_name in self.get_all_document_names():
+                norm_name = self._normalize_tr(doc_name)
+
+                if not any(kw in norm_name for kw in matched_keywords):
+                    continue
+                if dept_filters and not any(d in norm_name for d in dept_filters):
+                    continue
+                if year_filters and not any(y in norm_name for y in year_filters):
+                    continue
+
+                matched = self.collection.get(
+                    where={"source": doc_name},
+                    include=["documents", "metadatas"]
+                )
+                combined = list(zip(
+                    matched.get("ids", []),
+                    matched.get("documents", []),
+                    matched.get("metadatas", [])
+                ))
+                combined.sort(key=lambda item: item[0])
+
+                for _, text, meta in combined:
+                    if text not in seen_contents:
+                        exact_file_docs.append({
+                            "text": text,
+                            "source": meta.get("source", doc_name),
+                            "page": meta.get("page", 1),
+                            "score": 0.9800
+                        })
+                        seen_contents.add(text)
+
+        final_docs = list(exact_file_docs)
+        for doc in semantic_docs:
+            if doc["text"] not in seen_contents:
+                final_docs.append(doc)
+                seen_contents.add(doc["text"])
+
+        return final_docs
 
     def get_all_document_names(self) -> list[str]:
-        """Veritabanında indekslenmiş tüm benzersiz PDF dosya adlarını döndürür."""
         all_data = self.collection.get(include=["metadatas"])
         sources = {
             meta["source"]

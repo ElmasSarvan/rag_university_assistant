@@ -1,49 +1,23 @@
-import os
-import sys
 import streamlit as st
-
-sys.path.append(os.path.join(os.path.dirname(__file__), "src"))
-from generator import UniversityAssistant
+from src.generator import UniversityAssistant
 
 st.set_page_config(
-    page_title="Kastamonu Üni. MMF Bilgi Asistanı",
+    page_title="Kastamonu Üni. & MMF Bilgi Asistanı",
     page_icon="🎓",
     layout="wide"
 )
 
-st.title("🎓 Kastamonu Üniversitesi MMF Bilgi Asistanı")
-st.caption("Mühendislik ve Mimarlık Fakültesi resmi belgelerine dayalı RAG destekli öğrenci asistanı")
+st.title("🎓 Kastamonu Üniversitesi & MMF RAG Bilgi Asistanı")
+st.caption(
+    "Kastamonu Üniversitesi genel mevzuatları (Eğitim-Öğretim ve Sınav Yönetmeliği, ÇAP/Yandal, İME, Akademik Takvim) "
+    "ile Mühendislik ve Mimarlık Fakültesi (MMF) bölüm müfredatları ve staj yönergeleri üzerinde çalışan kaynak doğrulamalı bilgi asistanı."
+)
 
-with st.sidebar:
-    st.header("ℹ️ Sistem Bilgisi")
-    st.info(
-        "Bu asistan yalnızca fakültenin resmi yönergeleri, akademik takvimi, "
-        "müfredatları ve staj/İME belgeleri üzerinden kaynaklı yanıt üretir."
-    )
-    # Varsayılan değeri 3 yaparak yanıt hızını 2 kat artırdık
-    top_k = st.slider("Referans Alınacak Belge Sayısı (Top-K)", min_value=2, max_value=6, value=3)
-
-    st.markdown("---")
-    st.markdown("**💡 Örnek Sorular:**")
-    ornek_sorular = [
-        "İşletmede Mesleki Eğitim (İME) nedir ve şartları nelerdir?",
-        "Yaz dönemi staj başvuruları nasıl yapılır?",
-        "Bilgisayar Mühendisliği 2021 revize müfredatında hangi dersler var?",
-        "Çift Ana Dal (ÇAP) ve Yan Dal başvuru koşulları nelerdir?",
-        "Bitirme projesi yazım kılavuzuna göre sayfa düzeni nasıl olmalıdır?"
-    ]
-    for s in ornek_sorular:
-        if st.button(s, use_container_width=True):
-            st.session_state["secili_soru"] = s
-
-    st.markdown("---")
-    if st.button("🗑️ Sohbet Geçmişini Temizle", use_container_width=True):
-        st.session_state.messages = []
-        st.rerun()
 
 @st.cache_resource
 def load_assistant():
-    return UniversityAssistant(persist_directory="chroma_db")
+    return UniversityAssistant()
+
 
 try:
     assistant = load_assistant()
@@ -51,49 +25,90 @@ except Exception as e:
     st.error(f"Sistem başlatılırken hata oluştu: {e}")
     st.stop()
 
-if "messages" not in st.session_state:
-    st.session_state.messages = [
-        {
-            "role": "assistant",
-            "content": "Merhaba! Kastamonu Üniversitesi Mühendislik ve Mimarlık Fakültesi ile ilgili ders programları, müfredatlar, staj, İME, ÇAP/Yan Dal veya akademik takvim hakkında bana soru sorabilirsin.",
-            "sources": []
-        }
+# Yan Menü
+with st.sidebar:
+    st.header("⚙️ Arama Ayarları")
+    top_k = st.slider(
+        "Getirilecek Belge Parçası (Top-K)",
+        min_value=2,
+        max_value=10,
+        value=4,
+        help="Sorguyla en alakalı kaç belge parçasının dil modeline gönderileceğini belirler."
+    )
+
+    doc_count = len(assistant.retriever.get_all_document_names())
+    chunk_count = assistant.retriever.collection.count()
+    st.info(f"📚 **Veri Tabanı Durumu:**\n- Toplam Belge: **{doc_count} PDF**\n- İndekslenmiş Parça: **{chunk_count} chunk**")
+
+    st.divider()
+    st.subheader("💡 Örnek Sorular")
+    sample_questions = [
+        "Mühendislik ve Mimarlık Fakültesinde hangi bölümler var?",
+        "Bilgisayar Mühendisliği ve Elektrik-Elektronik Mühendisliği Çift Ana Dal eşdeğer dersleri nelerdir?",
+        "Bilgisayar Mühendisliği 2021 revize müfredatında hangi dersler var?",
+        "İşletmede Mesleki Eğitim (İME) şartları ve başvuru takvimi nedir?",
+        "2026-2027 Akademik Takvim tarihleri nelerdir?"
     ]
 
-for msg in st.session_state.messages:
+    for q in sample_questions:
+        if st.button(q, use_container_width=True):
+            st.session_state["selected_question"] = q
+
+    if st.button("🗑️ Sohbet Geçmişini Temizle", use_container_width=True):
+        st.session_state["messages"] = []
+        st.rerun()
+
+# Sohbet Geçmişi Başlatma
+if "messages" not in st.session_state:
+    st.session_state["messages"] = []
+
+for msg in st.session_state["messages"]:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if msg.get("sources"):
-            with st.expander("📚 Kullanılan Resmi Kaynaklar"):
-                for src in msg["sources"]:
-                    st.markdown(f"- **{src['source']}** (Sayfa {src['page']}) — *Benzerlik: {src['score']}*")
+            with st.expander("📄 Kaynak Belgeler ve Sayfa Numaraları"):
+                for idx, src in enumerate(msg["sources"], 1):
+                    st.markdown(
+                        f"**{idx}. {src['source']}** — Sayfa: `{src['page']}` *(Benzerlik Skoru: {src['score']})*"
+                    )
+                    st.caption(src["text"][:300] + "...")
 
-prompt = st.chat_input("Fakülte ile ilgili sorunuzu yazın...")
-if "secili_soru" in st.session_state:
-    prompt = st.session_state.pop("secili_soru")
+# Kullanıcı Girdisi
+prompt = st.chat_input("Üniversite yönetmelikleri, müfredatlar veya staj esasları hakkında sorunuzu yazın...")
+if "selected_question" in st.session_state:
+    prompt = st.session_state.pop("selected_question")
 
 if prompt:
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    st.session_state["messages"].append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        try:
-            with st.spinner("İlgili belgeler bulunuyor..."):
-                token_gen, sources = assistant.ask_stream(prompt, top_k=top_k)
+        response_placeholder = st.empty()
+        full_response = ""
+        sources = []
 
-            # Kelimeler üretildiği anda ekrana akar (bekleme yok)
-            answer = st.write_stream(token_gen)
+        try:
+            for chunk_text, retrieved_sources in assistant.ask_stream(prompt, top_k=top_k):
+                full_response += chunk_text
+                sources = retrieved_sources
+                response_placeholder.markdown(full_response + "▌")
+
+            response_placeholder.markdown(full_response)
 
             if sources:
-                with st.expander("📚 Kullanılan Resmi Kaynaklar"):
-                    for src in sources:
-                        st.markdown(f"- **{src['source']}** (Sayfa {src['page']}) — *Benzerlik: {src['score']}*")
+                with st.expander("📄 Kaynak Belgeler ve Sayfa Numaraları"):
+                    for idx, src in enumerate(sources, 1):
+                        st.markdown(
+                            f"**{idx}. {src['source']}** — Sayfa: `{src['page']}` *(Benzerlik Skoru: {src['score']})*"
+                        )
+                        st.caption(src["text"][:300] + "...")
 
-            st.session_state.messages.append({
+            st.session_state["messages"].append({
                 "role": "assistant",
-                "content": answer,
+                "content": full_response,
                 "sources": sources
             })
+
         except Exception as e:
-            st.error(f"Hata: {e}")
+            st.error(f"Yanıt üretilirken bir hata oluştu: {e}")
