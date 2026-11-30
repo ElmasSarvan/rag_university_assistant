@@ -46,17 +46,25 @@ class UniversityAssistant:
                     "snippet": doc["text"]
                 })
 
+        # Veritabanındaki tüm belge isimlerini genel katalog olarak ekliyoruz
+        all_docs = self.retriever.get_all_document_names()
+        docs_catalog = ", ".join(all_docs)
+
         system_prompt = (
             "Sen Kastamonu Üniversitesi Mühendislik ve Mimarlık Fakültesi için geliştirilmiş resmi bir öğrenci bilgi asistanısın. "
             "Sana verilen [Belge] içeriklerine dayanarak öğrencinin sorusunu açık, net ve Türkçe olarak yanıtla.\n"
+            f"VERİTABANINDAKİ MEVCUT BELGE KATALOĞU: {docs_catalog}\n"
             "KURALLAR:\n"
-            "1. Sadece sana verilen belgelerdeki bilgileri kullan. Belgelerde olmayan bir bilgiyi asla tahmin etme veya uydurma.\n"
+            "1. Sadece sana verilen belgelerdeki ve katalogdaki bilgileri kullan. Olmayan bir bilgiyi asla tahmin etme veya uydurma.\n"
             "2. Eğer sorunun cevabı verilen belgelerde yoksa 'Bu bilgi mevcut fakülte belgelerinde yer almamaktadır.' de.\n"
             "3. Farklı yıllara ait müfredat veya takvim belgeleri varsa, cevabında hangi yılın belgesine göre konuştuğunu belirt.\n"
-            "4. Yanıtını maddeler halinde düzenli ve öz yaz."
+            "4. Eğer öğrenci fakültedeki bölümleri veya genel belge kapsamını sorarsa, hem [Belge] içeriklerinden hem de yukarıdaki belge kataloğundan yararlanarak eksiksiz listele.\n"
+            "5. Yanıtını maddeler halinde düzenli ve anlaşılır yaz."
         )
 
-        user_prompt = f"BAĞLAM BELGELERİ:\n{chr(10)*2 + ('---' + chr(10)*2).join(context_blocks)}\n\nÖĞRENCİ SORUSU: {question}"
+        context_text = "\n\n---\n\n".join(context_blocks)
+        user_prompt = f"BAĞLAM BELGELERİ:\n{context_text}\n\nÖĞRENCİ SORUSU: {question}"
+
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
@@ -111,5 +119,5 @@ class UniversityAssistant:
 
 if __name__ == "__main__":
     asistan = UniversityAssistant()
-    sonuc = asistan.ask("İME haftada kaç saat yapılır?")
+    sonuc = asistan.ask("Mühendislik ve Mimarlık Fakültesinde hangi bölümler var?")
     print(sonuc["answer"])
